@@ -18,5 +18,8 @@
     - '(?:pcQueueGetName\s*\([\s\w\*_,]*\))'
       # following function is disabled by configTHREAD_LOCAL_STORAGE_DELETE_CALLBACKS
     - '(?:vTaskSetThreadLocalStoragePointerAndDelCallback\s*\([\s\w\*_,]*\))'
+      # left to the linux log lock's own no-op definitions, which it calls on every log
+    - '(?:vPortDeferSwitches\s*\(\s*void\s*\))'
+    - '(?:vPortAllowSwitches\s*\(\s*void\s*\))'
     - PRIVILEGED_FUNCTION
     - portDONT_DISCARD
