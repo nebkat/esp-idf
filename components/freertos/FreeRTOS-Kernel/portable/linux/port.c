@@ -47,6 +47,19 @@ static int s_ux_critical_nesting = 0;
 /* TLS flag: true only when inside a real FreeRTOS task pthread */
 static __thread bool s_in_freertos_task = false;
 
+/* Simulated interrupts: a bit in a pending register for each, and the handler set for it.
+ * They are taken on a thread of their own, as the tick is, which holds s_port_mutex while
+ * the handlers run: a task's critical section defers them to its end, as on a CPU. */
+static uint32_t (*s_interrupt_handlers[portMAX_INTERRUPTS])(void);
+static uint32_t s_pending_interrupts;
+static pthread_mutex_t s_interrupt_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_interrupt_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t s_interrupt_thread;
+/* TLS flag: true only on the thread that takes simulated interrupts */
+static __thread bool s_in_isr = false;
+/* Set by a handler that yields from the ISR: the switch is made once they all return. */
+static bool s_isr_switch_required = false;
+
 bool linux_port_in_freertos_task(void)
 {
     return s_in_freertos_task;
@@ -296,6 +309,57 @@ static void *linux_port_scheduler_runner(void *arg)
     return NULL;
 }
 
+void vPortSetInterruptHandler(uint32_t ulInterruptNumber, uint32_t (*pvHandler)(void))
+{
+    configASSERT(ulInterruptNumber < portMAX_INTERRUPTS);
+    __atomic_store_n(&s_interrupt_handlers[ulInterruptNumber], pvHandler, __ATOMIC_SEQ_CST);
+}
+
+void vPortGenerateSimulatedInterrupt(uint32_t ulInterruptNumber)
+{
+    configASSERT(ulInterruptNumber < portMAX_INTERRUPTS);
+    pthread_mutex_lock(&s_interrupt_mutex);
+    __atomic_fetch_or(&s_pending_interrupts, 1UL << ulInterruptNumber, __ATOMIC_SEQ_CST);
+    pthread_cond_signal(&s_interrupt_cond);
+    pthread_mutex_unlock(&s_interrupt_mutex);
+}
+
+static void *linux_port_interrupt_runner(void *arg)
+{
+    (void)arg;
+    s_in_isr = true;
+
+    while (1) {
+        pthread_mutex_lock(&s_interrupt_mutex);
+        while (__atomic_load_n(&s_pending_interrupts, __ATOMIC_SEQ_CST) == 0) {
+            pthread_cond_wait(&s_interrupt_cond, &s_interrupt_mutex);
+        }
+        pthread_mutex_unlock(&s_interrupt_mutex);
+
+        /* Blocks while any task is in a critical section. Interrupts raised meanwhile are
+         * taken together. */
+        pthread_mutex_lock(&s_port_mutex);
+
+        TaskHandle_t current_task_hdl = xTaskGetCurrentTaskHandle();
+        s_isr_switch_required = false;
+        uint32_t pending = __atomic_exchange_n(&s_pending_interrupts, 0, __ATOMIC_SEQ_CST);
+        for (uint32_t interrupt = 0; pending != 0; interrupt++, pending >>= 1) {
+            uint32_t (*handler)(void) = __atomic_load_n(&s_interrupt_handlers[interrupt], __ATOMIC_SEQ_CST);
+            if ((pending & 1) != 0 && handler != NULL && handler() != pdFALSE) {
+                s_isr_switch_required = true;
+            }
+        }
+
+        /* Before the scheduler starts, the first tick picks the task to run. */
+        if (s_isr_switch_required && s_scheduler_started) {
+            linux_port_switch_context(current_task_hdl);
+        }
+
+        pthread_mutex_unlock(&s_port_mutex);
+    }
+    return NULL;
+}
+
 StackType_t *pxPortInitialiseStack(StackType_t *pxTopOfStack,
                                    StackType_t *pxEndOfStack,
                                    TaskFunction_t pxCode,
@@ -347,6 +411,12 @@ BaseType_t xPortStartScheduler(void)
     int ret = pthread_create(&s_scheduler_thread, NULL, linux_port_scheduler_runner, NULL);
     if (ret != 0) {
        linux_port_fatal_error("pthread_create", ret);
+    }
+
+    /* Start the thread that takes simulated interrupts */
+    ret = pthread_create(&s_interrupt_thread, NULL, linux_port_interrupt_runner, NULL);
+    if (ret != 0) {
+        linux_port_fatal_error("pthread_create", ret);
     }
 
     /* Should never return */
@@ -441,6 +511,12 @@ static bool linux_port_handle_deleted_task(TaskHandle_t scheduled_task_hdl,
 
 void vPortYield(void)
 {
+    /* portYIELD_FROM_ISR() in a simulated interrupt's handler */
+    if (s_in_isr) {
+        s_isr_switch_required = true;
+        return;
+    }
+
     pthread_mutex_lock(&s_port_mutex);
 
     thread_t *calling_thread = linux_port_get_calling_thread();

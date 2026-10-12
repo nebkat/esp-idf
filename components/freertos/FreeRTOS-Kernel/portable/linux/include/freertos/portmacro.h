@@ -117,6 +117,17 @@ extern void vPortSuspendScheduler(void);
 
 /*-----------------------------------------------------------*/
 
+/*
+ * Simulated interrupts, as the Windows port has them: vPortGenerateSimulatedInterrupt()
+ * may be called from any thread, FreeRTOS's or not, and the handler set for the number
+ * runs as an ISR once no task is in a critical section. A handler returns pdTRUE, or
+ * calls portYIELD_FROM_ISR(), when it has woken a task that should run now.
+ */
+#define portMAX_INTERRUPTS 32
+void vPortSetInterruptHandler( uint32_t ulInterruptNumber, uint32_t ( *pvHandler )( void ) );
+void vPortGenerateSimulatedInterrupt( uint32_t ulInterruptNumber );
+/*-----------------------------------------------------------*/
+
 extern void vPortThreadDying( void *pxTaskToDelete, volatile BaseType_t *pxPendYield );
 extern void vPortCancelThread( void *pxTaskToDelete );
 #define portPRE_TASK_DELETE_HOOK( pvTaskToDelete, pxPendYield ) vPortThreadDying( ( pvTaskToDelete ), ( pxPendYield ) )
