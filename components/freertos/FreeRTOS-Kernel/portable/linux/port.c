@@ -27,6 +27,9 @@ typedef struct thread {
     bool is_dying;
     bool yield_needed;
     struct event *ev;
+    /* vPortDeferSwitches() nesting, and whether a switch waits for it to end */
+    unsigned switch_deferrals;
+    bool switch_deferred;
 } thread_t;
 
 typedef struct task_thread_node {
@@ -46,6 +49,13 @@ static int s_ux_critical_nesting = 0;
 
 /* TLS flag: true only when inside a real FreeRTOS task pthread */
 static __thread bool s_in_freertos_task = false;
+/* The thread item of the FreeRTOS task a pthread runs, if it runs one. A key rather than
+ * __thread: GCC's emulated TLS allocates on a thread's first access to each variable, and
+ * vPortDeferSwitches() runs inside the host image's allocations. */
+static pthread_key_t s_thread_key;
+static pthread_once_t s_thread_key_once = PTHREAD_ONCE_INIT;
+static bool s_thread_key_created = false;
+static void linux_port_create_thread_key(void);
 
 /* Simulated interrupts: a bit in a pending register for each, and the handler set for it.
  * They are taken on a thread of their own, as the tick is, which holds s_port_mutex while
@@ -118,8 +128,10 @@ static void linux_port_unregister_thread(TaskHandle_t handle)
                 SLIST_REMOVE_HEAD(&s_task_thread_list, next);
             }
 
-            free(cur_node);
+            /* Freed once the lock is released: an allocator may itself enter a critical
+             * section, which looks up the calling thread under this lock. */
             pthread_mutex_unlock(&s_thread_map_mutex);
+            free(cur_node);
             return;
         }
 
@@ -171,23 +183,40 @@ pthread_t linux_port_get_scheduled_task_pthread(void)
     return thread ? thread->pthread : pthread_self();
 }
 
+/* A cleanup handler of a task's thread, run as it is cancelled or returns. Clearing the key
+ * ends vPortDeferSwitches() and vPortAllowSwitches() for the thread before its thread-local
+ * storage is released, which frees memory and would otherwise reach them, and through them
+ * that storage again. */
+static void linux_port_thread_exiting(void *arg)
+{
+    (void)arg;
+    pthread_setspecific(s_thread_key, NULL);
+}
+
 static void *linux_port_task_runner(void *arg)
 {
     /* Allow this thread to be cancelled */
     pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
 
+    thread_t *thread = arg;
+
     /* set the flag showing that this is a freertos task */
     s_in_freertos_task = true;
+    s_in_isr = false;
+    /* Last: until a task's key is set vPortDeferSwitches() does nothing, so the allocation of
+     * the port's thread-local flags above, on the thread's first access to each, cannot reach
+     * vPortEnterCritical() or vPortYield(), which read them. */
+    pthread_setspecific(s_thread_key, thread);
 
     /* setup the backtrace signal. ONLY triggered before abort so
      * it will not interfere with the simulation while its running */
     linux_port_setup_backtrace_signal();
 
-    thread_t *thread = arg;
-
     /* Block until scheduler signals first time, then run the task body. */
+    pthread_cleanup_push(linux_port_thread_exiting, NULL);
     event_wait(thread->ev);
     thread->pxCode(thread->pvParams);
+    pthread_cleanup_pop(1);
 
     return NULL;
 }
@@ -202,9 +231,9 @@ static void linux_port_block_thread(thread_t *thread)
     event_wait(thread->ev);
 }
 
-static void linux_port_increment_tick(void)
+static BaseType_t linux_port_increment_tick(void)
 {
-    (void)xTaskIncrementTick();
+    return xTaskIncrementTick();
 }
 
 static void linux_port_switch_context(TaskHandle_t current_task_hdl)
@@ -283,6 +312,18 @@ static void linux_port_switch_context(TaskHandle_t current_task_hdl)
     pthread_mutex_unlock(&s_port_mutex);
 }
 
+/* A switch the tick or an interrupt makes. While the running task is inside
+ * vPortDeferSwitches(), one that is required waits for it to end instead. */
+static void linux_port_preempt(TaskHandle_t current_task_hdl, bool switch_required)
+{
+    thread_t *current_thread = linux_port_get_thread_from_handle(current_task_hdl);
+    if (current_thread == NULL || __atomic_load_n(&current_thread->switch_deferrals, __ATOMIC_RELAXED) == 0) {
+        linux_port_switch_context(current_task_hdl);
+    } else if (switch_required) {
+        current_thread->switch_deferred = true;
+    }
+}
+
 static void *linux_port_scheduler_runner(void *arg)
 {
     (void)arg;
@@ -291,18 +332,18 @@ static void *linux_port_scheduler_runner(void *arg)
         /* sleep for a period of 1 tick */
         usleep(FREERTOS_SIM_TICK_PERIOD_US);
 
-        /* get the task that is currently scheduled */
-        TaskHandle_t current_task_hdl = xTaskGetCurrentTaskHandle();
-
         /* Lock the port mutex. This will block while any task is in a
          * critical section, ensuring ticks don't preempt critical code. */
         pthread_mutex_lock(&s_port_mutex);
 
+        /* get the task that is currently scheduled */
+        TaskHandle_t current_task_hdl = xTaskGetCurrentTaskHandle();
+
         /* increment the freertos tick */
-        linux_port_increment_tick();
+        BaseType_t switch_required = linux_port_increment_tick();
 
         /* schedule a new task, and schedule out the currently running one */
-        linux_port_switch_context(current_task_hdl);
+        linux_port_preempt(current_task_hdl, switch_required != pdFALSE);
 
         pthread_mutex_unlock(&s_port_mutex);
     }
@@ -352,7 +393,7 @@ static void *linux_port_interrupt_runner(void *arg)
 
         /* Before the scheduler starts, the first tick picks the task to run. */
         if (s_isr_switch_required && s_scheduler_started) {
-            linux_port_switch_context(current_task_hdl);
+            linux_port_preempt(current_task_hdl, true);
         }
 
         pthread_mutex_unlock(&s_port_mutex);
@@ -373,6 +414,8 @@ StackType_t *pxPortInitialiseStack(StackType_t *pxTopOfStack,
     pthread_attr_init(&thread_attr);
     pthread_attr_setstack(&thread_attr, pxEndOfStack, thread_stack_size);
 
+    pthread_once(&s_thread_key_once, linux_port_create_thread_key);
+
     thread_t *thread = malloc(sizeof(thread_t));
     if (!thread) {
         linux_port_fatal_error("Failed to allocate thread metadata", -1);
@@ -383,6 +426,8 @@ StackType_t *pxPortInitialiseStack(StackType_t *pxTopOfStack,
     thread->is_dying = false;
     thread->yield_needed = false;
     thread->ev = event_create();
+    thread->switch_deferrals = 0;
+    thread->switch_deferred = false;
 
     linux_port_register_thread((TaskHandle_t)pxTopOfStack, thread);
 
@@ -488,6 +533,70 @@ void vPortExitCritical(void)
     }
 
     pthread_mutex_unlock(&s_port_mutex);
+}
+
+static void linux_port_create_thread_key(void)
+{
+    if (pthread_key_create(&s_thread_key, NULL) != 0) {
+        linux_port_fatal_error("pthread_key_create", -1);
+    }
+    __atomic_store_n(&s_thread_key_created, true, __ATOMIC_RELEASE);
+}
+
+static thread_t *linux_port_this_thread(void)
+{
+    /* No key before the first task is created, and no task to find */
+    if (!__atomic_load_n(&s_thread_key_created, __ATOMIC_ACQUIRE)) {
+        return NULL;
+    }
+    return pthread_getspecific(s_thread_key);
+}
+
+void vPortDeferSwitches(void)
+{
+    thread_t *thread = linux_port_this_thread();
+    if (thread == NULL) {
+        return;
+    }
+
+    /* Nested: the task is running, and the tick does not switch it out. */
+    unsigned deferrals = __atomic_load_n(&thread->switch_deferrals, __ATOMIC_RELAXED);
+    if (deferrals != 0) {
+        __atomic_store_n(&thread->switch_deferrals, deferrals + 1, __ATOMIC_RELAXED);
+        return;
+    }
+
+    /* A task the tick has switched out, but whose pthread has not blocked yet, waits
+     * here until it is scheduled again, instead of taking a lock it would hold while
+     * switched out. */
+    vPortEnterCritical();
+    __atomic_store_n(&thread->switch_deferrals, 1, __ATOMIC_RELAXED);
+    vPortExitCritical();
+}
+
+void vPortAllowSwitches(void)
+{
+    thread_t *thread = linux_port_this_thread();
+    if (thread == NULL) {
+        return;
+    }
+
+    unsigned deferrals = __atomic_load_n(&thread->switch_deferrals, __ATOMIC_RELAXED);
+    if (deferrals != 1) {
+        if (deferrals > 1) {
+            __atomic_store_n(&thread->switch_deferrals, deferrals - 1, __ATOMIC_RELAXED);
+        }
+        return;
+    }
+
+    vPortEnterCritical();
+    __atomic_store_n(&thread->switch_deferrals, 0, __ATOMIC_RELAXED);
+    if (thread->switch_deferred) {
+        thread->switch_deferred = false;
+        /* Made as the critical section ends: this one, or the outermost one the task is in. */
+        thread->yield_needed = true;
+    }
+    vPortExitCritical();
 }
 
 /* Handle the case where the calling pthread is not a registered FreeRTOS task.
