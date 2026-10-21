@@ -30,6 +30,7 @@ typedef struct thread {
     /* vPortDeferSwitches() nesting, and whether a switch waits for it to end */
     unsigned switch_deferrals;
     bool switch_deferred;
+    uint64_t switch_deferred_since_ns;
 } thread_t;
 
 typedef struct task_thread_node {
@@ -46,6 +47,8 @@ static pthread_mutex_t s_port_mutex;
 static pthread_t s_scheduler_thread;
 static bool s_scheduler_started = false;
 static int s_ux_critical_nesting = 0;
+
+static PortSwitchDeferralStats_t s_switch_deferral_stats;
 
 /* TLS flag: true only when inside a real FreeRTOS task pthread */
 static __thread bool s_in_freertos_task = false;
@@ -312,6 +315,38 @@ static void linux_port_switch_context(TaskHandle_t current_task_hdl)
     pthread_mutex_unlock(&s_port_mutex);
 }
 
+static uint64_t linux_port_get_time_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void linux_port_record_deferred_switch(uint64_t waited_ns)
+{
+    uint64_t waited_us_64 = waited_ns / 1000;
+    uint32_t waited_us = waited_us_64 > UINT32_MAX ? UINT32_MAX : (uint32_t)waited_us_64;
+    uint32_t bucket = 0;
+
+    for (uint32_t limit_us = 10; bucket < portSWITCH_DEFERRAL_BUCKETS - 1 && waited_us >= limit_us; limit_us *= 10) {
+        bucket++;
+    }
+    __atomic_add_fetch(&s_switch_deferral_stats.ulSwitches, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&s_switch_deferral_stats.ulWaited[bucket], 1, __ATOMIC_RELAXED);
+    if (waited_us > __atomic_load_n(&s_switch_deferral_stats.ulLongestUs, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&s_switch_deferral_stats.ulLongestUs, waited_us, __ATOMIC_RELAXED);
+    }
+}
+
+void vPortGetSwitchDeferralStats(PortSwitchDeferralStats_t *pxStats)
+{
+    pxStats->ulSwitches = __atomic_load_n(&s_switch_deferral_stats.ulSwitches, __ATOMIC_RELAXED);
+    for (uint32_t bucket = 0; bucket < portSWITCH_DEFERRAL_BUCKETS; bucket++) {
+        pxStats->ulWaited[bucket] = __atomic_load_n(&s_switch_deferral_stats.ulWaited[bucket], __ATOMIC_RELAXED);
+    }
+    pxStats->ulLongestUs = __atomic_load_n(&s_switch_deferral_stats.ulLongestUs, __ATOMIC_RELAXED);
+}
+
 /* A switch the tick or an interrupt makes. While the running task is inside
  * vPortDeferSwitches(), one that is required waits for it to end instead. */
 static void linux_port_preempt(TaskHandle_t current_task_hdl, bool switch_required)
@@ -319,7 +354,8 @@ static void linux_port_preempt(TaskHandle_t current_task_hdl, bool switch_requir
     thread_t *current_thread = linux_port_get_thread_from_handle(current_task_hdl);
     if (current_thread == NULL || __atomic_load_n(&current_thread->switch_deferrals, __ATOMIC_RELAXED) == 0) {
         linux_port_switch_context(current_task_hdl);
-    } else if (switch_required) {
+    } else if (switch_required && !current_thread->switch_deferred) {
+        current_thread->switch_deferred_since_ns = linux_port_get_time_ns();
         current_thread->switch_deferred = true;
     }
 }
@@ -428,6 +464,7 @@ StackType_t *pxPortInitialiseStack(StackType_t *pxTopOfStack,
     thread->ev = event_create();
     thread->switch_deferrals = 0;
     thread->switch_deferred = false;
+    thread->switch_deferred_since_ns = 0;
 
     linux_port_register_thread((TaskHandle_t)pxTopOfStack, thread);
 
@@ -593,6 +630,7 @@ void vPortAllowSwitches(void)
     __atomic_store_n(&thread->switch_deferrals, 0, __ATOMIC_RELAXED);
     if (thread->switch_deferred) {
         thread->switch_deferred = false;
+        linux_port_record_deferred_switch(linux_port_get_time_ns() - thread->switch_deferred_since_ns);
         /* Made as the critical section ends: this one, or the outermost one the task is in. */
         thread->yield_needed = true;
     }
