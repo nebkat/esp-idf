@@ -20,7 +20,7 @@
 ESP_LOG_ATTR_TAG(TAG, "secure_boot");
 
 #ifdef CONFIG_SECURE_BOOT
-static void efuse_batch_write_begin(bool *need_fix)
+static __attribute__((unused)) void efuse_batch_write_begin(bool *need_fix)
 {
     if (*need_fix == false) {
         esp_efuse_batch_write_begin();
@@ -45,6 +45,17 @@ static void update_efuses(bool need_fix, esp_err_t err)
         }
     }
 }
+#if CONFIG_SECURE_BOOT_V2_ENABLED_EXTERNALLY
+/* An external tool owns every secure boot eFuse: report what it left unprotected, but burn nothing. */
+#define SB_V2_FIX_BEGIN(need_fix)   ((void)(need_fix))
+#define SB_V2_FIX(call)             ESP_OK
+#define SB_V2_FIXING                "Left unchanged, as SECURE_BOOT_V2_ENABLED_EXTERNALLY is set."
+#else
+#define SB_V2_FIX_BEGIN(need_fix)   efuse_batch_write_begin(need_fix)
+#define SB_V2_FIX(call)             (call)
+#define SB_V2_FIXING                "Fixing.."
+#endif
+
 #ifdef CONFIG_SECURE_BOOT_V1_ENABLED
 static esp_err_t secure_boot_v1_check(bool *need_fix)
 {
@@ -84,9 +95,9 @@ static esp_err_t secure_boot_v2_check(bool *need_fix)
         // But we keep it here just in case (any unexpected behavior).
     }
     if (!esp_efuse_get_key_dis_write(block)) {
-        efuse_batch_write_begin(need_fix);
-        ESP_LOGW(TAG, "eFuse BLOCK%d should not be writeable. Fixing..", block);
-        err = esp_efuse_set_key_dis_write(block);
+        SB_V2_FIX_BEGIN(need_fix);
+        ESP_LOGW(TAG, "eFuse BLOCK%d should not be writeable. " SB_V2_FIXING, block);
+        err = SB_V2_FIX(esp_efuse_set_key_dis_write(block));
     }
     return err;
 }
@@ -115,27 +126,27 @@ static esp_err_t secure_boot_v2_check(bool *need_fix)
                     // This state is not expected unless the eFuses have been manually misconfigured.
                 }
                 if (!esp_efuse_get_key_dis_write(block)) {
-                    efuse_batch_write_begin(need_fix);
-                    ESP_LOGW(TAG, "eFuse BLOCK%d should not be writeable. Fixing..", block);
+                    SB_V2_FIX_BEGIN(need_fix);
+                    ESP_LOGW(TAG, "eFuse BLOCK%d should not be writeable. " SB_V2_FIXING, block);
                     if (err == ESP_OK) {
-                        err = esp_efuse_set_key_dis_write(block);
+                        err = SB_V2_FIX(esp_efuse_set_key_dis_write(block));
                     }
                 }
             }
             if (!esp_efuse_get_keypurpose_dis_write(block)) {
-                efuse_batch_write_begin(need_fix);
-                ESP_LOGW(TAG, "The KEY_PURPOSE_SECURE_BOOT_DIGEST%d should be write-protected. Fixing..", block);
+                SB_V2_FIX_BEGIN(need_fix);
+                ESP_LOGW(TAG, "The KEY_PURPOSE_SECURE_BOOT_DIGEST%d should be write-protected. " SB_V2_FIXING, block);
                 if (err == ESP_OK) {
-                    err = esp_efuse_set_keypurpose_dis_write(block);
+                    err = SB_V2_FIX(esp_efuse_set_keypurpose_dis_write(block));
                 }
             }
         } else {
             if (!esp_efuse_get_digest_revoke(i)) {
 #ifndef CONFIG_SECURE_BOOT_ALLOW_UNUSED_DIGEST_SLOTS
-                efuse_batch_write_begin(need_fix);
-                ESP_LOGW(TAG, "Unused SECURE_BOOT_DIGEST%d should be revoked. Fixing..", i);
+                SB_V2_FIX_BEGIN(need_fix);
+                ESP_LOGW(TAG, "Unused SECURE_BOOT_DIGEST%d should be revoked. " SB_V2_FIXING, i);
                 if (err == ESP_OK) {
-                    err = esp_efuse_set_digest_revoke(i);
+                    err = SB_V2_FIX(esp_efuse_set_digest_revoke(i));
                 }
 #else
                 ESP_LOGW(TAG, "Unused SECURE_BOOT_DIGEST%d should be revoked. It will not be fixed due to the config", i);
@@ -183,7 +194,11 @@ void esp_secure_boot_init_checks(void)
 #endif
         update_efuses(need_fix, err);
     } else {
+#if CONFIG_SECURE_BOOT_V2_ENABLED_EXTERNALLY
+        ESP_LOGW(TAG, "Secure boot is not enabled in eFuse yet; SECURE_BOOT_V2_ENABLED_EXTERNALLY leaves it to an external tool");
+#else
         ESP_LOGE(TAG, "Mismatch in secure boot settings: the app config is enabled but eFuse not");
+#endif
     }
 #endif // CONFIG_SECURE_BOOT
 

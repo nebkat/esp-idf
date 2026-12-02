@@ -225,6 +225,10 @@ static esp_err_t image_load(esp_image_load_mode_t mode, const esp_partition_pos_
         // skip the signature check in bootloader when the debugger is attached.
         // This is done to allow for breakpoints in Flash.
         bool do_verify_sig = !esp_cpu_dbgr_is_attached();
+#elif CONFIG_SECURE_BOOT_V2_ENABLED_EXTERNALLY
+        // Until SECURE_BOOT_EN is burned the ROM verifies no bootloader, so a signature check here would protect
+        // nothing; the image's appended hash is checked instead, as without secure boot.
+        bool do_verify_sig = esp_secure_boot_enabled();
 #else // CONFIG_SECURE_BOOT
         bool do_verify_sig = true;
 #endif // end checking for JTAG
@@ -232,6 +236,15 @@ static esp_err_t image_load(esp_image_load_mode_t mode, const esp_partition_pos_
             err = verify_secure_boot_signature(sha_handle, data, image_digest, verified_digest);
             sha_handle = NULL; // verify_secure_boot_signature finishes sha_handle
         }
+#if CONFIG_SECURE_BOOT_V2_ENABLED_EXTERNALLY
+        else {
+            ESP_LOGI(TAG, "Secure boot is not enabled in eFuse, skipping the image signature check");
+            if (data->image.hash_appended) {
+                err = verify_simple_hash(sha_handle, data);
+                sha_handle = NULL; // verify_simple_hash finishes sha_handle
+            }
+        }
+#endif
 #else // SECURE_BOOT_CHECK_SIGNATURE
         // No secure boot, but SHA-256 can be appended for basic corruption detection
         if (sha_handle != NULL && !esp_cpu_dbgr_is_attached()) {
