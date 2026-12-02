@@ -778,6 +778,28 @@ menu "Security features"
             This can lead to permanent bricking of the device, in case all keys are revoked
             because of signature verification failure.
 
+    config SECURE_BOOT_V2_ENABLED_EXTERNALLY
+        bool "Leave every secure boot eFuse to an external tool"
+        depends on SECURE_BOOT_V2_ENABLED && !SECURE_BOOT_REQUIRE_ALREADY_ENABLED
+        depends on !SECURE_BOOT_FLASH_ENC_KEYS_BURN_TOGETHER
+        default n
+        help
+            If not set (default), and secure boot is not yet enabled in eFuse, the bootloader enables it on
+            its first boot: it burns the public key digests of its own signature blocks when no digest is
+            burned yet, revokes the unused digest slots, burns SECURE_BOOT_EN and the other security eFuses,
+            and the app write-protects the digest blocks it finds unprotected at every startup.
+
+            If this option is set, neither the bootloader nor the app programs any eFuse for secure boot.
+            Until SECURE_BOOT_EN is burned, neither checks an image's signature either, the bootloader
+            when it boots an app nor the app when it takes an update: the ROM verifies no bootloader
+            until then, so such a check would protect nothing. Each checks the image's appended SHA-256
+            instead, as without secure boot. Once an external tool (such as espefuse) has burned the
+            digests, SECURE_BOOT_EN and whatever else the device needs, the ROM, the bootloader and the
+            app enforce secure boot as usual, and the app reports what is missing without fixing it.
+
+            Options that burn eFuses outside secure boot, such as SECURE_ENABLE_SECURE_ROM_DL_MODE, which
+            the app applies at every startup, are not affected.
+
     config SECURE_BOOT_V2_ALLOW_EFUSE_RD_DIS
         bool "Do not disable the ability to further read protect eFuses"
         depends on SECURE_BOOT_V2_ENABLED
