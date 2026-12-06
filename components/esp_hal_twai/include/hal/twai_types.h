@@ -50,6 +50,8 @@ typedef union {
         uint32_t ack_err: 1;        /**< ACK error (no ack), transmission without acknowledge received */
         uint32_t crc_err: 1;        /**< CRC error, received frame's CRC does not match its content */
         uint32_t other_err: 1;      /**< Bus error of a kind not covered by the flags above */
+        uint32_t tx_dir: 1;         /**< The bus error occurred while this node was transmitting */
+        uint32_t rx_overrun: 1;     /**< Received frames were lost because the RX FIFO overran */
     };
     uint32_t val;                   /**< Integrated error flags */
 } twai_error_flags_t;

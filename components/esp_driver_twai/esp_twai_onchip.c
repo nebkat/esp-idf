@@ -297,6 +297,12 @@ static void _node_isr_main(void *arg)
             } else {    // failed to read from RX fifo because message is overrun
 #if !TWAI_LL_SUPPORT(RX_STATUS)
                 twai_hal_clear_rx_fifo_overrun(twai_ctx->hal);
+                if (twai_ctx->cbs.on_error) {
+                    twai_error_event_data_t e_data = {
+                        .err_flags = { .rx_overrun = 1 },
+                    };
+                    do_yield |= twai_ctx->cbs.on_error(&twai_ctx->api_base, &e_data, twai_ctx->user_data);
+                }
                 break;
 #endif
             }
