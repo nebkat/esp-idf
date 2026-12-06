@@ -216,6 +216,18 @@ static inline bool _node_is_tx_all_done(twai_onchip_ctx_t *node)
     return true;
 }
 
+// Received frames were lost: tell on_error. Returns whether a higher priority task was woken.
+static bool _node_report_rx_overrun(twai_onchip_ctx_t *twai_ctx)
+{
+    if (!twai_ctx->cbs.on_error) {
+        return false;
+    }
+    twai_error_event_data_t e_data = {
+        .err_flags = { .rx_overrun = 1 },
+    };
+    return twai_ctx->cbs.on_error(&twai_ctx->api_base, &e_data, twai_ctx->user_data);
+}
+
 static void _node_isr_main(void *arg)
 {
     BaseType_t do_yield = pdFALSE;
@@ -232,6 +244,8 @@ static void _node_isr_main(void *arg)
             twai_ll_reset_register(twai_ctx->ctrlr_id);
         }
         twai_hal_recover_from_reset(twai_ctx->hal);
+        // the reset discarded whatever the RX FIFO held
+        do_yield |= _node_report_rx_overrun(twai_ctx);
     }
 #endif
 
@@ -295,6 +309,7 @@ static void _node_isr_main(void *arg)
                     atomic_store(&twai_ctx->rx_isr, false);
                 }
             } else {    // failed to read from RX fifo because message is overrun
+                do_yield |= _node_report_rx_overrun(twai_ctx);
 #if !TWAI_LL_SUPPORT(RX_STATUS)
                 twai_hal_clear_rx_fifo_overrun(twai_ctx->hal);
                 break;
