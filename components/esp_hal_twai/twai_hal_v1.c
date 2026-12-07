@@ -282,9 +282,14 @@ static inline uint32_t twai_hal_decode_interrupt(twai_hal_context_t *hal_ctx)
 #endif
         //The controller can only retransmit forever or send single shot. A bounded retry_cnt sends single shot and
         //marks a failed attempt for twai_hal_retry_tx(), completing the frame only on success or once its attempts run out.
+        //Lost arbitration is no failure: the frame is re-sent however often it loses, as a retransmitting controller would.
+        bool arb_lost = (interrupts & TWAI_LL_INTR_ALI) || (state_flags & TWAI_HAL_STATE_FLAG_TX_ARB_LOST);
+        TWAI_HAL_CLEAR_BITS(state_flags, TWAI_HAL_STATE_FLAG_TX_ARB_LOST);
         if (!(status & TWAI_LL_STATUS_TCS) && !(state_flags & TWAI_HAL_STATE_FLAG_BUS_OFF) &&
-                hal_ctx->retry_cnt > 0 && hal_ctx->tx_fail_cnt < hal_ctx->retry_cnt) {
-            hal_ctx->tx_fail_cnt++;
+                hal_ctx->retry_cnt > 0 && (arb_lost || hal_ctx->tx_fail_cnt < hal_ctx->retry_cnt)) {
+            if (!arb_lost) {
+                hal_ctx->tx_fail_cnt++;
+            }
             TWAI_HAL_SET_BITS(state_flags, TWAI_HAL_STATE_FLAG_TX_RETRY_PENDING);
         } else {
             TWAI_HAL_SET_BITS(events, TWAI_HAL_EVENT_TX0_DONE);
@@ -311,6 +316,10 @@ static inline uint32_t twai_hal_decode_interrupt(twai_hal_context_t *hal_ctx)
     //Arbitration Lost Interrupt triggered on losing arbitration
     if (interrupts & TWAI_LL_INTR_ALI) {
         TWAI_HAL_SET_BITS(events, TWAI_HAL_EVENT_ARB_LOST);
+        //Held for the TX interrupt that ends this attempt, unless it came with this one
+        if (!(interrupts & TWAI_LL_INTR_TI)) {
+            TWAI_HAL_SET_BITS(state_flags, TWAI_HAL_STATE_FLAG_TX_ARB_LOST);
+        }
     }
     hal_ctx->state_flags = state_flags;
     return events;
@@ -453,6 +462,7 @@ void twai_hal_set_tx_buffer_and_transmit(twai_hal_context_t *hal_ctx, twai_hal_f
     twai_ll_set_tx_buffer(hal_ctx->dev, tx_frame);
     //Keep the frame for re-sending failed single shot attempts
     hal_ctx->tx_fail_cnt = 0;
+    TWAI_HAL_CLEAR_BITS(hal_ctx->state_flags, TWAI_HAL_STATE_FLAG_TX_ARB_LOST);
     memcpy(hal_ctx->tx_retry_frame, tx_frame, sizeof(twai_hal_frame_t));
     twai_hal_start_tx(hal_ctx, tx_frame);
     TWAI_HAL_SET_BITS(hal_ctx->state_flags, TWAI_HAL_STATE_FLAG_TX_BUFF_OCCUPIED);
