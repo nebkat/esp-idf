@@ -112,6 +112,8 @@ static void linux_port_register_thread(TaskHandle_t handle, thread_t *thread)
     pthread_mutex_unlock(&s_thread_map_mutex);
 }
 
+/* handle is the key the thread was registered with: the task's top of stack, which its TCB
+ * holds first, not the TCB itself */
 static void linux_port_unregister_thread(TaskHandle_t handle)
 {
     if (handle == NULL) {
@@ -807,7 +809,7 @@ void vPortCancelThread(void *pxTaskToDelete)
     /* Save fields and unregister while holding the lock. */
     pthread_t pt = thread->pthread;
     event_t *ev = thread->ev;
-    linux_port_unregister_thread((TaskHandle_t)pxTaskToDelete);
+    linux_port_unregister_thread((TaskHandle_t)(*(StackType_t **)pxTaskToDelete));
 
     /* Release the mutex before joining – the dying thread may need the
      * scheduler (which also takes s_port_mutex) to reach a cancellation
