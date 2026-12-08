@@ -448,7 +448,13 @@ StackType_t *pxPortInitialiseStack(StackType_t *pxTopOfStack,
     /* Store the thread data at the start of the stack. */
     thread_stack_size = (pxTopOfStack - pxEndOfStack) * sizeof(*pxTopOfStack);
     pthread_attr_init(&thread_attr);
-    pthread_attr_setstack(&thread_attr, pxEndOfStack, thread_stack_size);
+    if (pthread_attr_setstack(&thread_attr, pxEndOfStack, thread_stack_size) != 0) {
+        /* macOS takes only a page-aligned stack of whole pages, so there the thread runs on a
+         * stack of its own and never writes the task's. The top word is marked so that a stack
+         * high water mark, which reads up from the bottom to the first byte that is not the
+         * fill byte, stops inside the task's stack rather than past its end. */
+        *pxTopOfStack = 0;
+    }
 
     pthread_once(&s_thread_key_once, linux_port_create_thread_key);
 
