@@ -769,7 +769,12 @@ __attribute__((weak)) int socket(int domain, int type, int protocol)
     return freertos_linux_coop_socket(domain, type, protocol);
 }
 
+/* As the host's C library declares it: GCC's -Warray-parameter tells a bound from a pointer. */
+#if __APPLE__
+__attribute__((weak)) int socketpair(int domain, int type, int protocol, int *sv)
+#else
 __attribute__((weak)) int socketpair(int domain, int type, int protocol, int sv[2])
+#endif
 {
     return freertos_linux_coop_socketpair(domain, type, protocol, sv);
 }
