@@ -25,9 +25,10 @@ if(${target} STREQUAL "linux")
                            PRIV_INCLUDE_DIRS ${priv_inc}
                            PRIV_REQUIRES freertos)
 
-    target_link_libraries(${COMPONENT_LIB} PRIVATE dl)
-
     if(CONFIG_VFS_SUPPORT_IO)
+        # vfs_linux_default_coop.c resolves the C library's own calls with dlsym()
+        target_link_libraries(${COMPONENT_LIB} PRIVATE dl)
+
         # On macOS, C symbols have a leading underscore prefix.
         if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
             target_link_libraries(${COMPONENT_LIB} INTERFACE "-u _esp_vfs_include_linux_coop_init")
