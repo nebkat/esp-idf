@@ -159,6 +159,13 @@ void vPortGetSwitchDeferralStats( PortSwitchDeferralStats_t *pxStats );
  * for its lock, which a thread the caller has stopped may hold.
  */
 BaseType_t xPortGetTaskThread( void * xTask, pthread_t * pxThread );
+
+/*
+ * For a crash handler: from now on the port's tick and interrupt threads switch no task and
+ * run no interrupt handler, so that once the running task's thread is stopped the kernel's
+ * lists hold still. A tick or interrupt already under way finishes. There is no undoing it.
+ */
+void vPortHaltScheduling( void );
 /*-----------------------------------------------------------*/
 
 extern void vPortThreadDying( void *pxTaskToDelete, volatile BaseType_t *pxPendYield );

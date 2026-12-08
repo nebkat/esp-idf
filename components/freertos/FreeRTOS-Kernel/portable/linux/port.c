@@ -385,6 +385,14 @@ static void linux_port_preempt(TaskHandle_t current_task_hdl, bool switch_requir
     }
 }
 
+/* Set by vPortHaltScheduling(): the tick and interrupt threads leave the tasks as they are */
+static bool s_halted = false;
+
+void vPortHaltScheduling(void)
+{
+    __atomic_store_n(&s_halted, true, __ATOMIC_SEQ_CST);
+}
+
 static void *linux_port_scheduler_runner(void *arg)
 {
     (void)arg;
@@ -396,6 +404,10 @@ static void *linux_port_scheduler_runner(void *arg)
         /* Lock the port mutex. This will block while any task is in a
          * critical section, ensuring ticks don't preempt critical code. */
         pthread_mutex_lock(&s_port_mutex);
+        if (__atomic_load_n(&s_halted, __ATOMIC_SEQ_CST)) {
+            pthread_mutex_unlock(&s_port_mutex);
+            continue;
+        }
 
         /* get the task that is currently scheduled */
         TaskHandle_t current_task_hdl = xTaskGetCurrentTaskHandle();
@@ -441,6 +453,11 @@ static void *linux_port_interrupt_runner(void *arg)
         /* Blocks while any task is in a critical section. Interrupts raised meanwhile are
          * taken together. */
         pthread_mutex_lock(&s_port_mutex);
+        if (__atomic_load_n(&s_halted, __ATOMIC_SEQ_CST)) {
+            pthread_mutex_unlock(&s_port_mutex);
+            usleep(FREERTOS_SIM_TICK_PERIOD_US);
+            continue;
+        }
 
         TaskHandle_t current_task_hdl = xTaskGetCurrentTaskHandle();
         s_isr_switch_required = false;
