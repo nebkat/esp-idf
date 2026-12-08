@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <errno.h>
+#include <signal.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/queue.h>
@@ -19,6 +21,9 @@
 
 #define FREERTOS_SIM_TICK_PERIOD_US (1000000 / CONFIG_FREERTOS_HZ)
 
+/* Sent to a task's thread to stop it when the tick or an interrupt switches its task out */
+#define LINUX_PORT_STOP_SIGNAL SIGUSR2
+
 typedef struct thread {
     const char *name;
     pthread_t pthread;
@@ -27,6 +32,14 @@ typedef struct thread {
     bool is_dying;
     bool yield_needed;
     struct event *ev;
+    /* Whether the thread may run its task: set when the task is switched in, and cleared
+     * when it is switched out and the thread has stopped running it */
+    bool running;
+    /* Set to have the thread stop running its task, which it does in linux_port_take_stop() */
+    bool stop_requested;
+    /* How deep the thread is in port code that holds one of the port's own locks without
+     * s_port_mutex; a stop waits for it to leave */
+    unsigned lock_depth;
     /* vPortDeferSwitches() nesting, and whether a switch waits for it to end */
     unsigned switch_deferrals;
     bool switch_deferred;
@@ -48,6 +61,13 @@ static pthread_t s_scheduler_thread;
 static bool s_scheduler_started = false;
 static int s_ux_critical_nesting = 0;
 
+/* Signalled as a thread stops running its task, for the thread that stops it */
+static pthread_mutex_t s_stop_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_stop_cond = PTHREAD_COND_INITIALIZER;
+
+/* Set by vPortHaltScheduling(): the tick and interrupt threads leave the tasks as they are */
+static bool s_halted = false;
+
 static PortSwitchDeferralStats_t s_switch_deferral_stats;
 
 /* TLS flag: true only when inside a real FreeRTOS task pthread */
@@ -59,6 +79,7 @@ static pthread_key_t s_thread_key;
 static pthread_once_t s_thread_key_once = PTHREAD_ONCE_INIT;
 static bool s_thread_key_created = false;
 static void linux_port_create_thread_key(void);
+static thread_t *linux_port_this_thread(void);
 
 /* Simulated interrupts: a bit in a pending register for each, and the handler set for it.
  * They are taken on a thread of their own, as the tick is, which holds s_port_mutex while
@@ -93,6 +114,153 @@ static void linux_port_fatal_error(const char *msg, int err)
     abort();
 }
 
+/*
+ * A task's thread runs the task only while the task is switched in, as only one task runs
+ * on a CPU. A task blocking or yielding switches itself out and its thread parks. When the
+ * tick or an interrupt switches a task out instead, the thread that makes the switch stops
+ * the task's thread: it sends it LINUX_PORT_STOP_SIGNAL, whose handler parks the thread
+ * wherever the task is, and lets the task switched in run only once that thread has parked.
+ * The thread returns from the handler when its task is switched in again.
+ *
+ * The thread that stops another holds s_port_mutex until it has stopped, so a task is never
+ * stopped in a critical section. Where a task's thread holds another lock of the port's own
+ * (its thread list's, its event's, the simulated interrupts') it is between
+ * linux_port_lock_region_enter() and linux_port_lock_region_exit(), and a stop that arrives
+ * there takes effect when it leaves. That the task may hold a lock of the host's own instead
+ * is for vPortDeferSwitches() to prevent.
+ */
+
+/* Waits until the thread's task is switched in. Not on the event alone: a wake from a switch
+ * in that the thread did not wait for, as it was on its way to park, must not release it once
+ * its task is switched out again. */
+static void linux_port_park(thread_t *thread)
+{
+    while (!__atomic_load_n(&thread->running, __ATOMIC_ACQUIRE)) {
+        event_wait(thread->ev);
+    }
+}
+
+/* Stops the calling task's thread, if asked to, until its task is switched in again. Outside
+ * any lock region. */
+static void linux_port_take_stop(thread_t *thread)
+{
+    while (__atomic_load_n(&thread->stop_requested, __ATOMIC_ACQUIRE)) {
+        /* In a region, so that the handler leaves the request to this loop */
+        __atomic_add_fetch(&thread->lock_depth, 1, __ATOMIC_RELAXED);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_exchange_n(&thread->stop_requested, false, __ATOMIC_ACQ_REL)) {
+            pthread_mutex_lock(&s_stop_mutex);
+            __atomic_store_n(&thread->running, false, __ATOMIC_RELEASE);
+            pthread_cond_broadcast(&s_stop_cond);
+            pthread_mutex_unlock(&s_stop_mutex);
+            linux_port_park(thread);
+        }
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        __atomic_sub_fetch(&thread->lock_depth, 1, __ATOMIC_RELAXED);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    }
+}
+
+static void linux_port_stop_handler(int sig)
+{
+    (void)sig;
+    const int saved_errno = errno;
+    thread_t *thread = linux_port_this_thread();
+    if (thread != NULL && __atomic_load_n(&thread->lock_depth, __ATOMIC_RELAXED) == 0) {
+        linux_port_take_stop(thread);
+    }
+    errno = saved_errno;
+}
+
+static void linux_port_setup_stop_signal(void)
+{
+    struct sigaction sa = { 0 };
+    sa.sa_handler = linux_port_stop_handler;
+    sigemptyset(&sa.sa_mask);
+    /* A system call the task was in when stopped is made again where the host allows */
+    sa.sa_flags = SA_RESTART;
+    if (sigaction(LINUX_PORT_STOP_SIGNAL, &sa, NULL) != 0) {
+        linux_port_fatal_error("sigaction", errno);
+    }
+}
+
+/* Called by the task's thread itself, if it is one */
+static thread_t *linux_port_lock_region_enter(thread_t *thread)
+{
+    if (thread != NULL) {
+        __atomic_add_fetch(&thread->lock_depth, 1, __ATOMIC_RELAXED);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    }
+    return thread;
+}
+
+static void linux_port_lock_region_exit(thread_t *thread)
+{
+    if (thread != NULL) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_sub_fetch(&thread->lock_depth, 1, __ATOMIC_RELAXED) == 0) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            linux_port_take_stop(thread);
+        }
+    }
+}
+
+/* Parks the calling task's thread until its task is switched in */
+static void linux_port_block_thread(thread_t *thread)
+{
+    linux_port_lock_region_enter(thread);
+    linux_port_park(thread);
+    linux_port_lock_region_exit(thread);
+}
+
+/* Stops a thread whose task is being switched out while it runs, and returns once it has
+ * stopped, or false if scheduling has been halted meanwhile. With s_port_mutex held, from
+ * any thread but the one stopped. */
+static bool linux_port_stop_thread(thread_t *thread)
+{
+    __atomic_store_n(&thread->stop_requested, true, __ATOMIC_RELEASE);
+    const int err = pthread_kill(thread->pthread, LINUX_PORT_STOP_SIGNAL);
+
+    /* Not cancelled while it holds s_port_mutex, if a task's thread makes the switch */
+    int cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    pthread_mutex_lock(&s_stop_mutex);
+    while (err == 0 && __atomic_load_n(&thread->running, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&s_halted, __ATOMIC_SEQ_CST)) {
+            /* A crash handler may hold the thread: it is left as it is */
+            __atomic_store_n(&thread->stop_requested, false, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&s_stop_mutex);
+            pthread_setcancelstate(cancel_state, NULL);
+            return false;
+        }
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_nsec += 10 * 1000 * 1000;
+        if (deadline.tv_nsec >= 1000 * 1000 * 1000) {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000 * 1000 * 1000;
+        }
+        pthread_cond_timedwait(&s_stop_cond, &s_stop_mutex, &deadline);
+    }
+    /* Or the thread is gone */
+    __atomic_store_n(&thread->running, false, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&s_stop_mutex);
+    pthread_setcancelstate(cancel_state, NULL);
+    return true;
+}
+
+static void linux_port_lock_thread_map(void)
+{
+    linux_port_lock_region_enter(linux_port_this_thread());
+    pthread_mutex_lock(&s_thread_map_mutex);
+}
+
+static void linux_port_unlock_thread_map(void)
+{
+    pthread_mutex_unlock(&s_thread_map_mutex);
+    linux_port_lock_region_exit(linux_port_this_thread());
+}
+
 static void linux_port_register_thread(TaskHandle_t handle, thread_t *thread)
 {
     if (handle == NULL) {
@@ -107,9 +275,9 @@ static void linux_port_register_thread(TaskHandle_t handle, thread_t *thread)
     node->handle = handle;
     node->thread = thread;
 
-    pthread_mutex_lock(&s_thread_map_mutex);
+    linux_port_lock_thread_map();
     SLIST_INSERT_HEAD(&s_task_thread_list, node, next);
-    pthread_mutex_unlock(&s_thread_map_mutex);
+    linux_port_unlock_thread_map();
 }
 
 /* handle is the key the thread was registered with: the task's top of stack, which its TCB
@@ -120,7 +288,7 @@ static void linux_port_unregister_thread(TaskHandle_t handle)
         return;
     }
 
-    pthread_mutex_lock(&s_thread_map_mutex);
+    linux_port_lock_thread_map();
 
     task_thread_node_t *cur_node = SLIST_FIRST(&s_task_thread_list);
     task_thread_node_t *prev_node = NULL;
@@ -135,7 +303,7 @@ static void linux_port_unregister_thread(TaskHandle_t handle)
 
             /* Freed once the lock is released: an allocator may itself enter a critical
              * section, which looks up the calling thread under this lock. */
-            pthread_mutex_unlock(&s_thread_map_mutex);
+            linux_port_unlock_thread_map();
             free(cur_node);
             return;
         }
@@ -144,7 +312,7 @@ static void linux_port_unregister_thread(TaskHandle_t handle)
         cur_node = SLIST_NEXT(cur_node, next);
     }
 
-    pthread_mutex_unlock(&s_thread_map_mutex);
+    linux_port_unlock_thread_map();
 }
 
 static thread_t *linux_port_get_thread_from_handle(TaskHandle_t handle)
@@ -153,16 +321,16 @@ static thread_t *linux_port_get_thread_from_handle(TaskHandle_t handle)
         return NULL;
     }
 
-    pthread_mutex_lock(&s_thread_map_mutex);
+    linux_port_lock_thread_map();
     task_thread_node_t *node = NULL;
     SLIST_FOREACH(node, &s_task_thread_list, next) {
         if (node->handle == (TaskHandle_t)(*(StackType_t **)(handle))) {
             thread_t *t = node->thread;
-            pthread_mutex_unlock(&s_thread_map_mutex);
+            linux_port_unlock_thread_map();
             return t;
         }
     }
-    pthread_mutex_unlock(&s_thread_map_mutex);
+    linux_port_unlock_thread_map();
     return NULL;
 }
 
@@ -172,6 +340,7 @@ BaseType_t xPortGetTaskThread(void *xTask, pthread_t *pxThread)
         return pdFALSE;
     }
 
+    thread_t *self = linux_port_lock_region_enter(linux_port_this_thread());
     const bool locked = pthread_mutex_trylock(&s_thread_map_mutex) == 0;
     const TaskHandle_t key = (TaskHandle_t)(*(StackType_t **)xTask);
     BaseType_t found = pdFALSE;
@@ -186,22 +355,23 @@ BaseType_t xPortGetTaskThread(void *xTask, pthread_t *pxThread)
     if (locked) {
         pthread_mutex_unlock(&s_thread_map_mutex);
     }
+    linux_port_lock_region_exit(self);
     return found;
 }
 
 static thread_t *linux_port_get_calling_thread(void)
 {
     pthread_t self = pthread_self();
-    pthread_mutex_lock(&s_thread_map_mutex);
+    linux_port_lock_thread_map();
     task_thread_node_t *node = NULL;
     SLIST_FOREACH(node, &s_task_thread_list, next) {
         if (pthread_equal(node->thread->pthread, self)) {
             thread_t *thread = node->thread;
-            pthread_mutex_unlock(&s_thread_map_mutex);
+            linux_port_unlock_thread_map();
             return thread;
         }
     }
-    pthread_mutex_unlock(&s_thread_map_mutex);
+    linux_port_unlock_thread_map();
     return NULL;
 }
 
@@ -214,11 +384,15 @@ pthread_t linux_port_get_scheduled_task_pthread(void)
 /* A cleanup handler of a task's thread, run as it is cancelled or returns. Clearing the key
  * ends vPortDeferSwitches() and vPortAllowSwitches() for the thread before its thread-local
  * storage is released, which frees memory and would otherwise reach them, and through them
- * that storage again. */
+ * that storage again. A thread that has gone runs its task no more, for a thread stopping it. */
 static void linux_port_thread_exiting(void *arg)
 {
-    (void)arg;
+    thread_t *thread = arg;
     pthread_setspecific(s_thread_key, NULL);
+    pthread_mutex_lock(&s_stop_mutex);
+    __atomic_store_n(&thread->running, false, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&s_stop_cond);
+    pthread_mutex_unlock(&s_stop_mutex);
 }
 
 static void *linux_port_task_runner(void *arg)
@@ -240,23 +414,19 @@ static void *linux_port_task_runner(void *arg)
      * it will not interfere with the simulation while its running */
     linux_port_setup_backtrace_signal();
 
-    /* Block until scheduler signals first time, then run the task body. */
-    pthread_cleanup_push(linux_port_thread_exiting, NULL);
-    event_wait(thread->ev);
+    /* Whatever the mask of the thread that created it */
+    sigset_t stop_signal;
+    sigemptyset(&stop_signal);
+    sigaddset(&stop_signal, LINUX_PORT_STOP_SIGNAL);
+    pthread_sigmask(SIG_UNBLOCK, &stop_signal, NULL);
+
+    /* Block until the task is first switched in, then run the task body. */
+    pthread_cleanup_push(linux_port_thread_exiting, thread);
+    linux_port_block_thread(thread);
     thread->pxCode(thread->pvParams);
     pthread_cleanup_pop(1);
 
     return NULL;
-}
-
-static void linux_port_unblock_thread(thread_t *thread)
-{
-    event_signal(thread->ev);
-}
-
-static void linux_port_block_thread(thread_t *thread)
-{
-    event_wait(thread->ev);
 }
 
 static BaseType_t linux_port_increment_tick(void)
@@ -264,11 +434,38 @@ static BaseType_t linux_port_increment_tick(void)
     return xTaskIncrementTick();
 }
 
+static uint64_t linux_port_get_time_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
 static void linux_port_switch_context(TaskHandle_t current_task_hdl)
 {
     pthread_mutex_lock(&s_port_mutex);
 
     thread_t *current_thread = linux_port_get_thread_from_handle(current_task_hdl);
+    const bool self_switch = current_thread != NULL && current_thread == linux_port_this_thread();
+
+    /* Stop the running task's thread, unless it is the one switching, before its task may
+     * be switched out: a task's thread runs it only while it is the current task, as a task
+     * reading which task is current expects. Inside vPortDeferSwitches() the switch waits
+     * for the task to leave it instead. */
+    if (!self_switch && current_thread != NULL && __atomic_load_n(&current_thread->running, __ATOMIC_RELAXED)) {
+        if (__atomic_load_n(&current_thread->switch_deferrals, __ATOMIC_RELAXED) != 0) {
+            if (!current_thread->switch_deferred) {
+                current_thread->switch_deferred_since_ns = linux_port_get_time_ns();
+                current_thread->switch_deferred = true;
+            }
+            pthread_mutex_unlock(&s_port_mutex);
+            return;
+        }
+        if (!linux_port_stop_thread(current_thread)) {
+            pthread_mutex_unlock(&s_port_mutex);
+            return;
+        }
+    }
 
     /* get the task that should be scheduled next */
     vTaskSwitchContext();
@@ -277,48 +474,16 @@ static void linux_port_switch_context(TaskHandle_t current_task_hdl)
     TaskHandle_t next_task_hdl = xTaskGetCurrentTaskHandle();
     thread_t *next_thread = linux_port_get_thread_from_handle(next_task_hdl);
 
-    /* unblock the newly scheduled task if it is different from
-     * the one already scheduled */
-    if (next_thread) {
-        /* Only unblock the thread if we are actually switching to a
-         * different one. Signaling the already-running thread would
-         * leave a stale event_triggered flag, causing its next
-         * event_wait (e.g. in vPortYield) to return immediately
-         * instead of blocking.
-         *
-         * Exception: on the very first switch, the task is still blocked
-         * in its initial event_wait (linux_port_task_runner), so we must
-         * signal it even though current_thread == next_thread. */
-        if (next_thread != current_thread || !s_scheduler_started) {
-            /* Discard any stale wake on the task being switched out.
-             *
-             * Because tasks are pthreads that cannot be forcibly paused,
-             * the port can only "unschedule" a task by choosing a different
-             * next task; the outgoing task keeps running until it next
-             * blocks itself in event_wait (e.g. via vPortYield). If, while
-             * it was unscheduled, the scheduler already switched back into
-             * it (event_signal in a later switch) without the task ever
-             * having parked in event_wait, that signal is never consumed
-             * and event_triggered stays latched. Its next voluntary block
-             * would then return immediately instead of blocking (e.g.
-             * vTaskDelay(100ms) returning in 0ms).
-             *
-             * Clearing here, under s_port_mutex and atomically with the
-             * scheduling decision, drops that latched-but-unconsumed wake.
-             * It is safe: a legitimate wake can only be delivered later,
-             * when the scheduler next selects this task as next_thread.
-             *
-             * Reached only for a genuine switch to a different task:
-             * entering this block with next_thread == current_thread
-             * happens solely on the first switch (!s_scheduler_started),
-             * which the current_thread NULL-check below also tolerates.
-             * The NULL-check additionally guards the deleted-task path
-             * where the outgoing task has no thread mapping. */
-            if (current_thread) {
-                event_clear(current_thread->ev);
-            }
-            linux_port_unblock_thread(next_thread);
-        }
+    /* The task switching itself out parks once it releases s_port_mutex */
+    if (self_switch && next_thread != current_thread) {
+        __atomic_store_n(&current_thread->running, false, __ATOMIC_RELAXED);
+    }
+
+    /* Switch the next task in, or the stopped one in again. Its thread is parked, or on its
+     * way to park. */
+    if (next_thread != NULL && !__atomic_load_n(&next_thread->running, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&next_thread->running, true, __ATOMIC_RELEASE);
+        event_signal(next_thread->ev);
     }
 
     if (!s_scheduler_started) {
@@ -338,13 +503,6 @@ static void linux_port_switch_context(TaskHandle_t current_task_hdl)
     }
 
     pthread_mutex_unlock(&s_port_mutex);
-}
-
-static uint64_t linux_port_get_time_ns(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
 static void linux_port_record_deferred_switch(uint64_t waited_ns)
@@ -372,21 +530,14 @@ void vPortGetSwitchDeferralStats(PortSwitchDeferralStats_t *pxStats)
     pxStats->ulLongestUs = __atomic_load_n(&s_switch_deferral_stats.ulLongestUs, __ATOMIC_RELAXED);
 }
 
-/* A switch the tick or an interrupt makes. While the running task is inside
- * vPortDeferSwitches(), one that is required waits for it to end instead. */
+/* A switch the tick or an interrupt makes: if one is required, as the first is, to start the
+ * first task */
 static void linux_port_preempt(TaskHandle_t current_task_hdl, bool switch_required)
 {
-    thread_t *current_thread = linux_port_get_thread_from_handle(current_task_hdl);
-    if (current_thread == NULL || __atomic_load_n(&current_thread->switch_deferrals, __ATOMIC_RELAXED) == 0) {
+    if (switch_required || !s_scheduler_started) {
         linux_port_switch_context(current_task_hdl);
-    } else if (switch_required && !current_thread->switch_deferred) {
-        current_thread->switch_deferred_since_ns = linux_port_get_time_ns();
-        current_thread->switch_deferred = true;
     }
 }
-
-/* Set by vPortHaltScheduling(): the tick and interrupt threads leave the tasks as they are */
-static bool s_halted = false;
 
 void vPortHaltScheduling(void)
 {
@@ -432,10 +583,12 @@ void vPortSetInterruptHandler(uint32_t ulInterruptNumber, uint32_t (*pvHandler)(
 void vPortGenerateSimulatedInterrupt(uint32_t ulInterruptNumber)
 {
     configASSERT(ulInterruptNumber < portMAX_INTERRUPTS);
+    thread_t *self = linux_port_lock_region_enter(linux_port_this_thread());
     pthread_mutex_lock(&s_interrupt_mutex);
     __atomic_fetch_or(&s_pending_interrupts, 1UL << ulInterruptNumber, __ATOMIC_SEQ_CST);
     pthread_cond_signal(&s_interrupt_cond);
     pthread_mutex_unlock(&s_interrupt_mutex);
+    linux_port_lock_region_exit(self);
 }
 
 static void *linux_port_interrupt_runner(void *arg)
@@ -510,14 +663,20 @@ StackType_t *pxPortInitialiseStack(StackType_t *pxTopOfStack,
     thread->is_dying = false;
     thread->yield_needed = false;
     thread->ev = event_create();
+    thread->running = false;
+    thread->stop_requested = false;
+    thread->lock_depth = 0;
     thread->switch_deferrals = 0;
     thread->switch_deferred = false;
     thread->switch_deferred_since_ns = 0;
 
     linux_port_register_thread((TaskHandle_t)pxTopOfStack, thread);
 
-    /* create the thread associated with the task being created */
+    /* create the thread associated with the task being created. pthread_create() takes locks
+     * of the host's: on macOS that of its list of threads, which pthread_kill() takes too. */
+    vPortDeferSwitches();
     const int ret = pthread_create(&thread->pthread, &thread_attr, linux_port_task_runner, thread);
+    vPortAllowSwitches();
     if (ret != 0) {
         linux_port_fatal_error("pthread_create", ret);
     }
@@ -529,6 +688,9 @@ BaseType_t xPortStartScheduler(void)
     /* set the port mutex to be recursive. Must be done before
      * vPortEnableInterrupts() which calls vPortExitCritical(). */
     linux_port_initialize_mutexes();
+
+    /* Before any task is switched in, and so may be stopped */
+    linux_port_setup_stop_signal();
 
     /* enable interrupt that were disabled in vTaskStartScheduler */
     vPortEnableInterrupts();
@@ -577,22 +739,22 @@ void vPortEnterCritical(void)
 
     /* First enter from a FreeRTOS task: ensure we're the scheduled task.
      * If not, release the mutex, block until the scheduler switches to us,
-     * then re-acquire. */
+     * then re-acquire. A thread whose task has been deleted and forgotten
+     * enters as a non-FreeRTOS thread does. */
     thread_t *calling_thread = linux_port_get_calling_thread();
-    thread_t *scheduled_thread = linux_port_get_thread_from_handle(xTaskGetCurrentTaskHandle());
-
-    while (calling_thread && !calling_thread->is_dying && calling_thread != scheduled_thread) {
+    while (calling_thread != NULL) {
+        thread_t *scheduled_thread = linux_port_get_thread_from_handle(xTaskGetCurrentTaskHandle());
+        if (calling_thread == scheduled_thread && !calling_thread->is_dying) {
+            break;
+        }
+        /* A task deleting itself is switched out here, and its thread is cancelled as it parks */
+        if (calling_thread == scheduled_thread) {
+            linux_port_switch_context(xTaskGetCurrentTaskHandle());
+        }
+        __atomic_store_n(&calling_thread->running, false, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&s_port_mutex);
         linux_port_block_thread(calling_thread);
         pthread_mutex_lock(&s_port_mutex);
-        calling_thread = linux_port_get_calling_thread();
-        scheduled_thread = linux_port_get_thread_from_handle(xTaskGetCurrentTaskHandle());
-    }
-
-    if (!calling_thread || calling_thread->is_dying) {
-        linux_port_switch_context(xTaskGetCurrentTaskHandle());
-        pthread_mutex_unlock(&s_port_mutex);
-        return;
     }
 
     s_ux_critical_nesting = 1;
@@ -651,9 +813,9 @@ void vPortDeferSwitches(void)
         return;
     }
 
-    /* A task the tick has switched out, but whose pthread has not blocked yet, waits
-     * here until it is scheduled again, instead of taking a lock it would hold while
-     * switched out. */
+    /* In a critical section, so that a switch the tick or an interrupt makes meanwhile either
+     * comes first, and the task's thread is stopped before it takes the lock, or sees that
+     * the switch is to wait. */
     vPortEnterCritical();
     __atomic_store_n(&thread->switch_deferrals, 1, __ATOMIC_RELAXED);
     vPortExitCritical();
@@ -729,15 +891,17 @@ void vPortYield(void)
     }
 
     /* Hand the CPU to the next ready task right now (mimics PendSV on real
-     * hardware). */
-    linux_port_switch_context(scheduled_task_hdl);
+     * hardware). A task already switched out has only to park. */
+    if (calling_thread == linux_port_get_thread_from_handle(scheduled_task_hdl)) {
+        linux_port_switch_context(scheduled_task_hdl);
+    } else {
+        __atomic_store_n(&calling_thread->running, false, __ATOMIC_RELAXED);
+    }
+    const bool switched_out = !__atomic_load_n(&calling_thread->running, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&s_port_mutex);
 
-    /* If the newly scheduled task is different from the calling thread,
-     * block until the scheduler resumes this task. */
-    TaskHandle_t next_task_hdl = xTaskGetCurrentTaskHandle();
-    thread_t *next_thread = linux_port_get_thread_from_handle(next_task_hdl);
-    if (calling_thread != next_thread) {
+    /* If another task was switched in, block until this one is again */
+    if (switched_out) {
         linux_port_block_thread(calling_thread);
     }
 }

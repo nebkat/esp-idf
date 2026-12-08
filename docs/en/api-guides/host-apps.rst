@@ -46,12 +46,14 @@ The FreeRTOS Linux simulator is available on ESP-IDF as a preview target. This s
 
 **Scheduling Model**
 
-The Linux simulator uses *cooperative preemption*: a dedicated scheduler thread advances the tick count at the rate set by ``configTICK_RATE_HZ`` and switches tasks by blocking and unblocking pthreads. A context switch happens only when a task interacts with the FreeRTOS kernel, so the simulator is not preemptive at the instruction level as on real hardware. As a result:
+The Linux simulator runs one task at a time, as a single-core chip does. A dedicated scheduler thread advances the tick count at the rate set by ``configTICK_RATE_HZ``. A task that blocks or yields parks its own pthread; when the tick or a simulated interrupt switches a task out instead, the port stops that task's pthread with ``SIGUSR2`` wherever it is, and resumes it there once the task is switched in again. As a result:
 
 .. list::
-    - A task that busy-loops without calling any FreeRTOS API will never be preempted. Preemption can only occur when a task interacts with the FreeRTOS kernel, such as entering or exiting a critical section, yielding, or calling any API that may block (e.g., ``vTaskDelay()``, ``xQueueReceive()``).
+    - A task is preempted even if it busy-loops without calling any FreeRTOS API.
     - Timing granularity is limited to the tick period (e.g., 10 ms at 100 Hz).
     - Critical sections are protected by mutexes rather than by disabling interrupts.
+    - ``SIGUSR2`` is reserved for the port. A system call that a task is in when it is stopped is restarted where the host allows; some, such as ``nanosleep()`` outside the port's own versions, may return ``EINTR`` instead.
+    - A task stopped while it holds a lock of the host C library keeps it until it runs again. Bracket such calls with ``vPortDeferSwitches()`` and ``vPortAllowSwitches()``.
 
 **Limitations**
 
