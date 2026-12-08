@@ -280,6 +280,11 @@ int freertos_linux_coop_fcntl(int fd, int cmd, int arg)
 int freertos_linux_coop_select(int nfds, fd_set *readfds, fd_set *writefds,
                       fd_set *exceptfds, struct timeval *timeout)
 {
+    /* Only a task must not block its thread; any other thread waits in the kernel */
+    if (!linux_port_in_freertos_task()) {
+        return real_select(nfds, readfds, writefds, exceptfds, timeout);
+    }
+
     long timeout_ms = -1;
     if (timeout != NULL) {
         timeout_ms = (long)timeout->tv_sec * 1000 +
@@ -601,8 +606,9 @@ int freertos_linux_coop_pselect(int nfds, fd_set *readfds, fd_set *writefds,
 
 int freertos_linux_coop_poll(struct pollfd *fds, nfds_t nfds, int timeout)
 {
-    if (timeout == 0) {
-        return real_poll(fds, nfds, 0);
+    /* Only a task must not block its thread; any other thread waits in the kernel */
+    if (timeout == 0 || !linux_port_in_freertos_task()) {
+        return real_poll(fds, nfds, timeout);
     }
 
     long timeout_ms = -1;
