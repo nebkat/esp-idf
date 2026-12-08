@@ -166,6 +166,29 @@ static thread_t *linux_port_get_thread_from_handle(TaskHandle_t handle)
     return NULL;
 }
 
+BaseType_t xPortGetTaskThread(void *xTask, pthread_t *pxThread)
+{
+    if (xTask == NULL) {
+        return pdFALSE;
+    }
+
+    const bool locked = pthread_mutex_trylock(&s_thread_map_mutex) == 0;
+    const TaskHandle_t key = (TaskHandle_t)(*(StackType_t **)xTask);
+    BaseType_t found = pdFALSE;
+    task_thread_node_t *node = NULL;
+    SLIST_FOREACH(node, &s_task_thread_list, next) {
+        if (node->handle == key) {
+            *pxThread = node->thread->pthread;
+            found = pdTRUE;
+            break;
+        }
+    }
+    if (locked) {
+        pthread_mutex_unlock(&s_thread_map_mutex);
+    }
+    return found;
+}
+
 static thread_t *linux_port_get_calling_thread(void)
 {
     pthread_t self = pthread_self();

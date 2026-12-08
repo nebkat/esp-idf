@@ -32,6 +32,7 @@
 #define PORTMACRO_H
 
 #include <limits.h>
+#include <pthread.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -150,6 +151,14 @@ typedef struct
     uint32_t ulLongestUs;
 } PortSwitchDeferralStats_t;
 void vPortGetSwitchDeferralStats( PortSwitchDeferralStats_t *pxStats );
+
+/*
+ * The thread that runs a task, for a host program to act on it as a thread: to stop it or
+ * read its stack from a crash handler, say. Returns pdFALSE, leaving *pxThread as it is, for
+ * a task the port has no thread for. It reads the port's list of threads without waiting
+ * for its lock, which a thread the caller has stopped may hold.
+ */
+BaseType_t xPortGetTaskThread( void * xTask, pthread_t * pxThread );
 /*-----------------------------------------------------------*/
 
 extern void vPortThreadDying( void *pxTaskToDelete, volatile BaseType_t *pxPendYield );
