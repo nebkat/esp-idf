@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include "sdkconfig.h"
 
 #ifdef __cplusplus
@@ -26,6 +27,17 @@ extern "C" {
  * After this the MSPI timing tuning can be done.
  */
 void esp_rtc_init(void);
+
+#if CONFIG_ESP_SYSTEM_BBPLL_RECALIB
+/**
+ * @brief Whether the bootloader that booted the app calibrates the BBPLL fully
+ *
+ * True for a bootloader whose description names ESP-IDF v5.2 or later; false when it has no
+ * description or the description cannot be read (an encrypted bootloader, for one).
+ * Called from esp_rtc_init(), before the flash driver is initialised.
+ */
+bool esp_clk_bootloader_calibrates_bbpll(void);
+#endif
 
 /**
  * @brief Initialize clock-related settings

@@ -48,7 +48,9 @@ void esp_rtc_init(void)
 #if CONFIG_ESP_SYSTEM_BBPLL_RECALIB
     // In earlier version of ESP-IDF, the PLL provided by bootloader is not stable enough.
     // Do calibration again here so that we can use better clock for the timing tuning.
-    recalib_bbpll();
+    if (!esp_clk_bootloader_calibrates_bbpll()) {
+        recalib_bbpll();
+    }
 #endif
 
 #if !CONFIG_IDF_ENV_FPGA
