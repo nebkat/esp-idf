@@ -16,6 +16,8 @@ extern "C" {
 
 /**
  * @brief Enable the TWAI node
+ * @note  A node that was disabled in bus-off may have to recover first.
+ *        Follow `on_state_change` callback or `twai_node_get_info` to know when it is back on the bus
  *
  * @param node Handle to the TWAI node
  * @return  - ESP_OK: Success
@@ -25,6 +27,7 @@ esp_err_t twai_node_enable(twai_node_handle_t node);
 
 /**
  * @brief Disable the TWAI node
+ * @note  Also works for a node in bus-off
  *
  * @param node Handle to the TWAI node
  * @return  - ESP_OK: Success
@@ -38,7 +41,7 @@ esp_err_t twai_node_disable(twai_node_handle_t node);
  *
  * @param node Handle to the TWAI node
  * @return  - ESP_OK: Success
- *          - ESP_ERR_INVALID_STATE: Node not in bus-off state
+ *          - ESP_ERR_INVALID_STATE: Node not in bus-off state, or disabled
  */
 esp_err_t twai_node_recover(twai_node_handle_t node);
 
