@@ -150,7 +150,7 @@ void twai_hal_start(twai_hal_context_t *hal_ctx)
 {
     twai_ll_set_mode(hal_ctx->dev, hal_ctx->enable_listen_only, hal_ctx->enable_self_test, hal_ctx->enable_loopback);
     if (twai_ll_get_status(hal_ctx->dev) & TWAI_LL_STATUS_BS) {
-        //Stopped in bus-off. Clearing the TEC ends bus-off but leaves the controller stuck, so it has to recover
+        //Clearing the TEC in bus-off would leave the controller stuck, let it recover instead
         (void) twai_ll_get_and_clear_intrs(hal_ctx->dev);
         twai_hal_start_bus_recovery(hal_ctx);
         return;

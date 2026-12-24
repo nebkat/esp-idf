@@ -64,7 +64,7 @@ typedef struct {
 #endif
 
     atomic_bool enabled;
-    _Atomic twai_error_state_t state;   // TWAI_ERROR_BUS_OFF while disabled, too
+    _Atomic twai_error_state_t state;   // also TWAI_ERROR_BUS_OFF while disabled
     twai_node_record_t history;
     uint8_t tx_slot_num;
 
@@ -220,7 +220,7 @@ static inline bool _node_is_tx_all_done(twai_onchip_ctx_t *node)
     return true;
 }
 
-// Give the frame in a hardware slot back to the application. Returns whether a higher priority task was woken.
+// Report the frame in a hardware slot as done and free the slot, returns whether a yield is required
 static bool _node_finish_tx(twai_onchip_ctx_t *node, uint8_t tx_idx, bool is_success)
 {
     BaseType_t do_yield = pdFALSE;
@@ -260,11 +260,6 @@ static void _node_isr_main(void *arg)
     twai_onchip_ctx_t *twai_ctx = arg;
     uint32_t events = twai_hal_get_events(twai_ctx->hal);    //Get the events that triggered the interrupt
     bool bus_off_changed = false;
-
-    if (atomic_load(&twai_ctx->state) == TWAI_ERROR_BUS_OFF) {
-        // every frame was finished when the node went bus-off, so a TX event now is a late one for them
-        events &= ~TWAI_HAL_EVENT_TX_DONE_MASK;
-    }
 
 #if TWAI_LL_HAS_RX_FRAME_ISSUE || TWAI_LL_HAS_RX_FIFO_ISSUE
     // Errata workaround: Reset the peripheral on detection of this errata condition.
@@ -341,24 +336,28 @@ static void _node_isr_main(void *arg)
 
     // deal TX event
     uint32_t tx_done_events = (events & TWAI_HAL_EVENT_TX_DONE_MASK) >> __builtin_ctz(TWAI_HAL_EVENT_TX0_DONE);
-    bool tx_ended = tx_done_events || bus_off_changed;
+    bool tx_ended = bus_off_changed;
     while (tx_done_events) {
         uint32_t slot_event = tx_done_events & -tx_done_events; // get the lowest event bit
         uint8_t tx_idx = __builtin_ctz(slot_event) / 2;
-        assert((tx_idx < twai_ctx->tx_slot_num) && twai_ctx->p_curr_tx[tx_idx]);
-        do_yield |= _node_finish_tx(twai_ctx, tx_idx, events & TWAI_HAL_EVENT_TX_SUCC_SLOT(tx_idx));
+        assert(tx_idx < twai_ctx->tx_slot_num);
+        // the event of a frame that bus-off ended can come late, when its slot is empty
+        if (twai_ctx->p_curr_tx[tx_idx]) {
+            do_yield |= _node_finish_tx(twai_ctx, tx_idx, events & TWAI_HAL_EVENT_TX_SUCC_SLOT(tx_idx));
+            tx_ended = true;
+        }
         tx_done_events &= ~slot_event;
     }
 
     if (bus_off_changed) {
-        // the hardware dropped the frames it had not finished and reports nothing for them
+        // bus-off drops the frames in the hardware, which may raise no event for them
         for (uint8_t tx_idx = 0; tx_idx < twai_ctx->tx_slot_num; tx_idx++) {
             if (twai_ctx->p_curr_tx[tx_idx]) {
                 do_yield |= _node_finish_tx(twai_ctx, tx_idx, false);
             }
         }
         if (!twai_ctx->idle_sem) {
-            // keep the hardware claimed in bus-off, so that new frames wait in the queue until the node is back
+            // frames wait in the queue until the node is back
             atomic_store(&twai_ctx->hw_busy, true);
         }
     }
@@ -559,14 +558,12 @@ static esp_err_t _node_enable(twai_node_handle_t node)
 #if TWAI_LL_SUPPORT(TIMESTAMP)
     if (twai_ctx->timestamp_freq_hz) {
         twai_hal_timer_start_with(twai_ctx->hal, _time_us_to_timestamp(esp_timer_get_time(), twai_ctx->timestamp_freq_hz));
-        ESP_RETURN_ON_ERROR(esp_intr_enable(twai_ctx->timer_intr_hdl), TAG, "enable timer interrupt failed");
     }
 #endif
     twai_error_state_t hw_state = twai_hal_get_err_state(twai_ctx->hal);
     // continuing the transaction if there be
     if (atomic_load(&twai_ctx->hw_busy) && hw_state != TWAI_ERROR_BUS_OFF) {
         if (_node_is_tx_all_done(twai_ctx)) {
-            // disabled in bus-off, which finished the frames in flight: go on with the queued ones
             if (!_node_start_tx_batch(twai_ctx, NULL)) {
                 _node_mark_tx_idle(twai_ctx);
                 xEventGroupSetBits(twai_ctx->event_group, TWAI_IDLE_EVENT_BIT);
@@ -581,6 +578,11 @@ static esp_err_t _node_enable(twai_node_handle_t node)
     }
     atomic_store(&twai_ctx->state, hw_state);
     atomic_store(&twai_ctx->enabled, true);
+#if TWAI_LL_SUPPORT(TIMESTAMP)
+    if (twai_ctx->timestamp_freq_hz) {
+        ESP_RETURN_ON_ERROR(esp_intr_enable(twai_ctx->timer_intr_hdl), TAG, "enable timer interrupt failed");
+    }
+#endif
     ESP_RETURN_ON_ERROR(esp_intr_enable(twai_ctx->intr_hdl), TAG, "enable interrupt failed");
     return ESP_OK;
 }

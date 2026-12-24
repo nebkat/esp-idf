@@ -577,10 +577,10 @@ TEST_CASE("twai bus off recovery (loopback)", "[twai]")
 }
 
 typedef struct {
-    atomic_int done;                // number of on_tx_done callbacks
-    atomic_int failed;              // number of them that reported a failure
+    atomic_int done;
+    atomic_int failed;
     const twai_frame_t *last_failed;
-    bool failed_after_bus_off;      // the state change was reported before the failed frame
+    bool failed_after_bus_off;
     atomic_bool bus_off;
 } test_bus_off_ctx_t;
 
@@ -643,7 +643,7 @@ static twai_node_handle_t test_new_bus_off_node(test_bus_off_ctx_t *ctx)
     return node_hdl;
 }
 
-// Send `frame_num` frames into a broken bus, the first of which takes the node to bus-off. The others stay queued.
+// The first frame takes the node to bus-off, the others stay queued
 static void test_send_until_bus_off(twai_node_handle_t node_hdl, test_bus_off_ctx_t *ctx, twai_frame_t *frames, int frame_num)
 {
     int done_before = ctx->done;
@@ -675,7 +675,6 @@ TEST_CASE("twai tx done once per frame across bus off (loopback)", "[twai]")
         test_send_until_bus_off(node_hdl, &ctx, frames, 4);
         TEST_ESP_OK(twai_node_recover(node_hdl));
         test_wait_node_state(node_hdl, TWAI_ERROR_ACTIVE);
-        // the queued frames are sent now
         TEST_ESP_OK(twai_node_transmit_wait_all_done(node_hdl, 1000));
         vTaskDelay(pdMS_TO_TICKS(10));
         TEST_ASSERT_EQUAL(4 * round, ctx.done);
@@ -693,11 +692,10 @@ TEST_CASE("twai disable in bus off (loopback)", "[twai]")
     twai_node_handle_t node_hdl = test_new_bus_off_node(&ctx);
 
     for (int round = 1; round <= 5; round++) {
-        // the last round has no queued frames to go on with
+        // the last round leaves the queue empty
         int frame_num = (round == 5) ? 1 : 4;
         test_send_until_bus_off(node_hdl, &ctx, frames, frame_num);
         if (round % 2) {
-            // disable while the node is recovering
             TEST_ESP_OK(twai_node_recover(node_hdl));
         }
         TEST_ESP_OK(twai_node_disable(node_hdl));
@@ -706,7 +704,6 @@ TEST_CASE("twai disable in bus off (loopback)", "[twai]")
         vTaskDelay(pdMS_TO_TICKS(50));
         TEST_ASSERT_EQUAL(4 * (round - 1) + 1, ctx.done);
 
-        // the node starts anew, and goes on with the queued frames
         TEST_ESP_OK(twai_node_enable(node_hdl));
         TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, twai_node_enable(node_hdl));
         test_wait_node_state(node_hdl, TWAI_ERROR_ACTIVE);
