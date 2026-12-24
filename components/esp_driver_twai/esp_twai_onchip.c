@@ -216,6 +216,28 @@ static inline bool _node_is_tx_all_done(twai_onchip_ctx_t *node)
     return true;
 }
 
+// Give the frame in a hardware slot back to the application. Returns whether a higher priority task was woken.
+static bool _node_finish_tx(twai_onchip_ctx_t *node, uint8_t tx_idx, bool is_success)
+{
+    BaseType_t do_yield = pdFALSE;
+    const twai_frame_t *done_frame = node->p_curr_tx[tx_idx];
+    node->p_curr_tx[tx_idx] = NULL;
+    if (node->idle_sem) {
+        // permit mode: the node is fully idle again before the permit is handed back,
+        // so a transmit from inside `on_tx_done` can take it and start the next frame at once
+        atomic_store(&node->hw_busy, false);
+        xSemaphoreGiveFromISR(node->idle_sem, &do_yield);
+    }
+    if (node->cbs.on_tx_done) {
+        twai_tx_done_event_data_t tx_ev = {
+            .is_tx_success = is_success,  // find 'on_error_cb' if not success
+            .done_tx_frame = done_frame,
+        };
+        do_yield |= node->cbs.on_tx_done(&node->api_base, &tx_ev, node->user_data);
+    }
+    return do_yield;
+}
+
 // Received frames were lost: tell on_error. Returns whether a higher priority task was woken.
 static bool _node_report_rx_overrun(twai_onchip_ctx_t *twai_ctx)
 {
@@ -233,6 +255,12 @@ static void _node_isr_main(void *arg)
     BaseType_t do_yield = pdFALSE;
     twai_onchip_ctx_t *twai_ctx = arg;
     uint32_t events = twai_hal_get_events(twai_ctx->hal);    //Get the events that triggered the interrupt
+    bool bus_off_changed = false;
+
+    if (atomic_load(&twai_ctx->state) == TWAI_ERROR_BUS_OFF) {
+        // every frame was finished when the node went bus-off, so a TX event now is a late one for them
+        events &= ~TWAI_HAL_EVENT_TX_DONE_MASK;
+    }
 
 #if TWAI_LL_HAS_RX_FRAME_ISSUE || TWAI_LL_HAS_RX_FIFO_ISSUE
     // Errata workaround: Reset the peripheral on detection of this errata condition.
@@ -273,23 +301,7 @@ static void _node_isr_main(void *arg)
         if (twai_ctx->cbs.on_state_change) {
             do_yield |= twai_ctx->cbs.on_state_change(&twai_ctx->api_base, &e_data, twai_ctx->user_data);
         }
-        // node recover from busoff, restart remain tx transaction
-        if ((e_data.old_sta == TWAI_ERROR_BUS_OFF) && (e_data.new_sta == TWAI_ERROR_ACTIVE)) {
-            if (twai_ctx->idle_sem) {
-                // permit mode: the frame in flight (if any) is lost, hand its permit back
-                memset(twai_ctx->p_curr_tx, 0, sizeof(twai_ctx->p_curr_tx));
-                if (atomic_exchange(&twai_ctx->hw_busy, false)) {
-                    BaseType_t sem_yield = pdFALSE;
-                    xSemaphoreGiveFromISR(twai_ctx->idle_sem, &sem_yield);
-                    do_yield |= sem_yield;
-                }
-            } else if (_node_start_tx_batch_from_isr(twai_ctx, &do_yield)) {
-                atomic_store(&twai_ctx->hw_busy, true);
-            } else {
-                _node_mark_tx_idle(twai_ctx);
-                xEventGroupSetBitsFromISR(twai_ctx->event_group, TWAI_IDLE_EVENT_BIT, &do_yield);
-            }
-        }
+        bus_off_changed = (e_data.old_sta == TWAI_ERROR_BUS_OFF) != (e_data.new_sta == TWAI_ERROR_BUS_OFF);
     }
 
     // deal RX event, then TX later, TODO: DIG-620
@@ -324,38 +336,34 @@ static void _node_isr_main(void *arg)
 #endif
 
     // deal TX event
-    if (events & TWAI_HAL_EVENT_TX_DONE_MASK) {
-        uint32_t tx_done_events = (events & TWAI_HAL_EVENT_TX_DONE_MASK) >> __builtin_ctz(TWAI_HAL_EVENT_TX0_DONE);
-        while (tx_done_events) {
-            uint32_t slot_event = tx_done_events & -tx_done_events; // get the lowest event bit
-            uint8_t tx_idx = __builtin_ctz(slot_event) / 2;
-            assert((tx_idx < twai_ctx->tx_slot_num) && twai_ctx->p_curr_tx[tx_idx]);
-            const twai_frame_t *done_frame = twai_ctx->p_curr_tx[tx_idx];
-            twai_ctx->p_curr_tx[tx_idx] = NULL;
-            if (twai_ctx->idle_sem) {
-                // permit mode: the node is fully idle again before the permit is handed back,
-                // so a transmit from inside `on_tx_done` can take it and start the next frame at once
-                atomic_store(&twai_ctx->hw_busy, false);
-                BaseType_t sem_yield = pdFALSE;
-                xSemaphoreGiveFromISR(twai_ctx->idle_sem, &sem_yield);
-                do_yield |= sem_yield;
-            }
-            if (twai_ctx->cbs.on_tx_done) {
-                twai_tx_done_event_data_t tx_ev = {
-                    .is_tx_success = (events & TWAI_HAL_EVENT_TX_SUCC_SLOT(tx_idx)),  // find 'on_error_cb' if not success
-                    .done_tx_frame = done_frame,
-                };
-                do_yield |= twai_ctx->cbs.on_tx_done(&twai_ctx->api_base, &tx_ev, twai_ctx->user_data);
-            }
-            tx_done_events &= ~slot_event;
-        }
+    uint32_t tx_done_events = (events & TWAI_HAL_EVENT_TX_DONE_MASK) >> __builtin_ctz(TWAI_HAL_EVENT_TX0_DONE);
+    bool tx_ended = tx_done_events || bus_off_changed;
+    while (tx_done_events) {
+        uint32_t slot_event = tx_done_events & -tx_done_events; // get the lowest event bit
+        uint8_t tx_idx = __builtin_ctz(slot_event) / 2;
+        assert((tx_idx < twai_ctx->tx_slot_num) && twai_ctx->p_curr_tx[tx_idx]);
+        do_yield |= _node_finish_tx(twai_ctx, tx_idx, events & TWAI_HAL_EVENT_TX_SUCC_SLOT(tx_idx));
+        tx_done_events &= ~slot_event;
+    }
 
-        // start a new TX batch only when all hardware TX buffers from this batch are done
-        if (!twai_ctx->idle_sem && _node_is_tx_all_done(twai_ctx) && (atomic_load(&twai_ctx->state) != TWAI_ERROR_BUS_OFF)) {
-            if (!_node_start_tx_batch_from_isr(twai_ctx, &do_yield)) {
-                _node_mark_tx_idle(twai_ctx);
-                xEventGroupSetBitsFromISR(twai_ctx->event_group, TWAI_IDLE_EVENT_BIT, &do_yield);
+    if (bus_off_changed) {
+        // the hardware dropped the frames it had not finished and reports nothing for them
+        for (uint8_t tx_idx = 0; tx_idx < twai_ctx->tx_slot_num; tx_idx++) {
+            if (twai_ctx->p_curr_tx[tx_idx]) {
+                do_yield |= _node_finish_tx(twai_ctx, tx_idx, false);
             }
+        }
+        if (!twai_ctx->idle_sem) {
+            // keep the hardware claimed in bus-off, so that new frames wait in the queue until the node is back
+            atomic_store(&twai_ctx->hw_busy, true);
+        }
+    }
+
+    // start a new TX batch only when all hardware TX buffers from this batch are done
+    if (tx_ended && !twai_ctx->idle_sem && _node_is_tx_all_done(twai_ctx) && (atomic_load(&twai_ctx->state) != TWAI_ERROR_BUS_OFF)) {
+        if (!_node_start_tx_batch_from_isr(twai_ctx, &do_yield)) {
+            _node_mark_tx_idle(twai_ctx);
+            xEventGroupSetBitsFromISR(twai_ctx->event_group, TWAI_IDLE_EVENT_BIT, &do_yield);
         }
     }
 
@@ -686,6 +694,15 @@ static esp_err_t _node_queue_tx(twai_node_handle_t node, const twai_frame_t *fra
             taken = xSemaphoreTake(twai_ctx->idle_sem, (timeout == -1) ? portMAX_DELAY : pdMS_TO_TICKS(timeout));
         }
         ESP_RETURN_ON_FALSE_ISR(taken == pdTRUE, ESP_ERR_TIMEOUT, TAG, "tx busy");
+        if (atomic_load(&twai_ctx->state) == TWAI_ERROR_BUS_OFF) {
+            // the node went bus-off during the wait, which is what freed the permit
+            if (xPortInIsrContext()) {
+                xSemaphoreGiveFromISR(twai_ctx->idle_sem, &yield_required);
+            } else {
+                xSemaphoreGive(twai_ctx->idle_sem);
+            }
+            return ESP_ERR_INVALID_STATE;
+        }
         atomic_store(&twai_ctx->hw_busy, true);
         twai_ctx->p_curr_tx[0] = frame;
         _node_start_trans(twai_ctx, 0);

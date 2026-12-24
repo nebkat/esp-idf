@@ -265,7 +265,8 @@ static inline uint32_t twai_hal_decode_interrupt(twai_hal_context_t *hal_ctx)
         //Lost arbitration is no failure: the frame is re-sent however often it loses, as a retransmitting controller would.
         bool arb_lost = (interrupts & TWAI_LL_INTR_ALI) || (state_flags & TWAI_HAL_STATE_FLAG_TX_ARB_LOST);
         TWAI_HAL_CLEAR_BITS(state_flags, TWAI_HAL_STATE_FLAG_TX_ARB_LOST);
-        if (!(status & TWAI_LL_STATUS_TCS) && !(state_flags & TWAI_HAL_STATE_FLAG_BUS_OFF) &&
+        //Bus-off, whether entered or left by this interrupt, ends the frame too.
+        if (!(status & TWAI_LL_STATUS_TCS) && !((state_flags | hal_ctx->state_flags) & TWAI_HAL_STATE_FLAG_BUS_OFF) &&
                 hal_ctx->retry_cnt > 0 && (arb_lost || hal_ctx->tx_fail_cnt < hal_ctx->retry_cnt)) {
             if (!arb_lost) {
                 hal_ctx->tx_fail_cnt++;
