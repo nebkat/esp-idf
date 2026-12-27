@@ -533,6 +533,9 @@ static void store_dnsserver_info(struct netif* netif, u8_t numdns, const ip_addr
     } else {
         ip_addr_copy(esp_netif->dns[numdns], *IP_ADDR_ANY);
     }
+    if (esp_netif == s_last_default_esp_netif) {
+        dns_setserver(numdns, dnsserver);
+    }
 }
 #endif
 
