@@ -44,6 +44,18 @@ typedef struct lwip_peer2peer_ctx {
     ppp_pcb *ppp;
 } lwip_peer2peer_ctx_t;
 
+static void post_lost_ip(esp_netif_t *netif)
+{
+    ip_event_got_ip_t evt = {
+            .esp_netif = netif,
+    };
+    esp_netif_update_default_netif(netif, ESP_NETIF_LOST_IP);
+    esp_err_t err = esp_event_post(IP_EVENT, netif->lost_ip_event, &evt, sizeof(evt), 0);
+    if (ESP_OK != err) {
+        ESP_LOGE(TAG, "%s: esp_event_post failed with code %d", netif->if_desc ? netif->if_desc : "", err);
+    }
+}
+
 /**
  * @brief lwip callback from PPP client used here to produce PPP error related events,
  * as well as some IP events
@@ -52,9 +64,6 @@ static void on_ppp_status_changed(ppp_pcb *pcb, int err_code, void *ctx)
 {
     esp_netif_t *netif = ctx;
     const char *name = netif->if_desc ? netif->if_desc : "";
-    ip_event_got_ip_t evt = {
-            .esp_netif = netif,
-    };
     esp_err_t err;
     struct lwip_peer2peer_ctx *obj =  (struct lwip_peer2peer_ctx*)netif->related_data;
     assert(obj->base.netif_type == PPP_LWIP_NETIF);
@@ -79,12 +88,7 @@ static void on_ppp_status_changed(ppp_pcb *pcb, int err_code, void *ctx)
             break;
         case PPPERR_CONNECT: /* Connection lost */
             ESP_LOGI(TAG, "%s: Connection lost", name);
-            esp_netif_update_default_netif(netif, ESP_NETIF_LOST_IP);
-            err = esp_event_post(IP_EVENT, netif->lost_ip_event, &evt, sizeof(evt), 0);
-
-            if (ESP_OK != err) {
-                ESP_LOGE(TAG, "%s: esp_event_post failed with code %d", name, err);
-            }
+            post_lost_ip(netif);
             return;
 
         case PPPERR_AUTHFAIL:
@@ -95,6 +99,7 @@ static void on_ppp_status_changed(ppp_pcb *pcb, int err_code, void *ctx)
             break;
         case PPPERR_PEERDEAD:
             ESP_LOGE(TAG, "%s: Connection timeout", name);
+            post_lost_ip(netif);
             break;
         case PPPERR_IDLETIMEOUT:
             ESP_LOGE(TAG, "%s: Idle Timeout", name);
